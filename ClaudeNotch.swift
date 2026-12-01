@@ -1019,6 +1019,36 @@ struct LemburToggle: View {
     }
 }
 
+// Header button for a free limit reset. The usage API does not report the resets an account has,
+// and the reset itself has no public endpoint, so the button opens the usage page of claude.ai,
+// where "Reset for free" sits under "Limit resets". The page is for the account signed in there.
+struct ResetLimitButton: View {
+    static let url = URL(string: "https://claude.ai/settings/usage")!
+    @State private var hovering = false
+
+    var body: some View {
+        Button { NSWorkspace.shared.open(Self.url) } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "arrow.counterclockwise")
+                Text("Reset for free")
+            }
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(hovering ? Ink.primary : Ink.secondary)
+            .padding(.horizontal, 9)
+            .frame(height: 26)
+            .background(ControlBackground(on: false, hovering: hovering))
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .buttonStyle(PressStyle())
+        .onHover { hovering = $0 }
+        .pointerStyle(.link)
+        .animation(.easeOut(duration: 0.14), value: hovering)
+        .help("Open the usage page of claude.ai to reset your limits for free")
+        .accessibilityLabel("Reset for free")
+        .accessibilityHint("Opens the usage page of claude.ai in the browser")
+    }
+}
+
 // Header toggle for the notes: a pencil in a square, filled while the notes are open.
 struct NotesToggle: View {
     let on: Bool
@@ -1382,6 +1412,7 @@ struct RootView: View {
             }
             Spacer()
             HStack(spacing: 6) {
+                ResetLimitButton()
                 NotesToggle(on: model.notesOpen) { setNotes(!model.notesOpen) }
                 LemburToggle(on: model.lembur, sleepAt: model.sleepAt) { model.toggleLembur() }
             }
