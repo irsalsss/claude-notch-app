@@ -14,19 +14,21 @@ To play the video, click the image. The file is [docs/demo.mp4](docs/demo.mp4).
 
 ## What the app shows
 
-The app has two states. The collapsed state is a black strip around the notch. When you move the pointer over the notch, the expanded state opens. When you move the pointer away, it closes.
+The app has two states. The collapsed state is a strip around the notch. It is black in the dark appearance and glass in the light appearance. When you move the pointer over the notch, the expanded state opens. When you move the pointer away, it closes.
 
 The collapsed state shows these items:
 
 - The Claude mark, on the left of the notch. If no session is working, the mark does not move.
 - A number next to the mark. If one or more sessions are working, the mark turns and the number shows the count of working sessions.
-- A blue dot that pulses, with a count. If one or more sessions wait for your answer, the dot shows. Examples are a question from Claude and a permission prompt.
-- One small bar for each account, on the right of the notch. Each bar shows the 5-hour usage of that account.
-- The 5-hour usage of the default account, as a percentage next to the bars.
+- A clay dot that pulses, with a count. If one or more sessions wait for your answer, the dot shows. Examples are a question from Claude and a permission prompt.
+- One small bar for each account, on the right of the notch. Each bar shows the 5-hour usage of that account. A bar is red from 90%.
+- The 5-hour usage of the default account, as a percentage next to the bars. The percentage is red from 90%.
+
+The app uses two colours. Clay marks a session that waits for your answer. Red marks a limit at 90% or more, or a problem. All other text and bars are neutral.
 
 The default account is the account that a plain `claude` command uses. claude-swap keeps the credentials of this account in `~/.claude`. A terminal tab that you start with `claude-swap run N` uses account `N` instead.
 
-The expanded state shows a blue list of the sessions that wait for your answer. Each row says `question` or `permission`. Below it, the expanded state shows a list of the working sessions. For each session, the list shows the session name, the folder, and the account number. Below the list, a card for each account shows one row of ring gauges: the 5-hour limit, the 7-day limit, and the time until each limit resets. The percentage is inside the ring. If claude-swap reports a weekly limit for one model, the card shows a ring with the name of that model, for example `Fable`. When the 7-day limit of an account reaches 90%, the card hides the 5-hour ring, and the notch shows the 7-day percentage for that account. When the 7-day limit reaches 100%, the card also hides the rings of the model limits, so only the 7-day ring stays. The header has a pencil button for the [notes](#notes) and the `Lembur` button for [mode lembur](#mode-lembur). The expanded state is glass (Liquid Glass on macOS 26 and later, a blur before it). The three buttons in the footer set its appearance: follow the system, light, or dark. The app keeps the choice. The collapsed notch stays black in every appearance. The chevron at the top right of an account card folds the card to one row: the account, a dot for each waiting or working state, and the percentage of each limit. The app keeps the folded cards.
+The expanded state shows a list of the sessions that wait for your answer, on a clay background. Each row says `question` or `permission`. Below it, the expanded state shows a list of the working sessions. For each session, the list shows the session name, the folder, and the account number. Below the list, a table shows one row for each account. Each limit has its own column: `5-hour`, `Weekly`, and one column for each model that has its own weekly limit, for example `Fable`. Each cell shows the percentage, a thin bar, and the time until the limit resets. Under the account name, the row says if a session needs you or works. A filled number marks the default account. When the 7-day limit of an account reaches 90%, the row hides its 5-hour cell, and the notch shows the 7-day percentage for that account. When the 7-day limit reaches 100%, the row also hides the cells of the model limits. The header has a pencil button for the [notes](#notes) and the `Lembur` button for [mode lembur](#mode-lembur). The expanded state is glass (Liquid Glass on macOS 26 and later, a blur before it). The three buttons in the footer set its appearance: follow the system, light, or dark. The app keeps the choice. The collapsed notch follows the same choice: black in the dark appearance, glass in the light appearance. When the pointer is on an account row, a chevron shows next to the name. The chevron folds the row to one line: the account, a dot for a waiting or working state, and the percentage of each limit. The app keeps the folded rows.
 
 If you turn on Reduce Motion in System Settings, the mark does not turn. A glow around the mark then shows that a session is working.
 
@@ -53,7 +55,7 @@ For iTerm2 and Terminal, the app uses AppleScript to select the tab. If you clic
 
 Mode lembur keeps the Mac awake until every Claude Code agent on this Mac stops. Then it puts the Mac to sleep. If you leave long work running and do not want the Mac to stay on all night, use this mode.
 
-To turn on mode lembur, open the expanded state and click `Lembur` in the header. The button turns purple, and a moon shows next to the Claude mark in the collapsed state. To cancel, click the button again.
+To turn on mode lembur, open the expanded state and click `Lembur` in the header. The button fills, and a moon shows next to the Claude mark in the collapsed state. To cancel, click the button again.
 
 While the mode is on, the app holds a macOS power assertion (a request to the system that blocks idle sleep). The display can still turn off and lock. A locked screen does not stop the work. Only system sleep stops it.
 
@@ -86,6 +88,16 @@ If the text cursor is in the notes and the pointer moves away, the expanded stat
 The usual shortcuts work in the notes: Cut, Copy, Paste, Select All, Undo, and Redo.
 
 The app keeps the notes in `~/Library/Application Support/ClaudeNotch/notes.md`. You can also open this file in another editor. The app reads the file again each time that the notes open. If you edit the file in another editor while the notes are open, the next change in the notes replaces that edit.
+
+## Drive temperature
+
+If an external SSD is connected, the expanded state shows a `Drives` list below the accounts. Each row shows the volume name, the model of the disk, a state, and the temperature in °C. The states are these:
+
+- `cool`: below 50°C.
+- `warm`: from 50°C to 64°C. This is normal during a long copy.
+- `hot, turn on the fan`: 65°C or more. The row is red. The collapsed state shows a red thermometer and the temperature next to the Claude mark.
+
+The app reads the temperature with `smartctl` from smartmontools. Install it with `brew install smartmontools`. If `smartctl` is not in `/opt/homebrew/bin` or `/usr/local/bin`, the list does not show. If a disk does not report a temperature, it does not show. An NVMe SSD in a USB4 or Thunderbolt enclosure reports one. Many USB enclosures do not.
 
 ## Requirements
 
@@ -170,6 +182,8 @@ The app reads the session activity from files that Claude Code writes. Claude Co
 
 The session files are in two places. Sessions that use the default account are in `~/.claude/sessions`. Sessions that you start with `claude-swap run N` are in `~/.claude-swap-backup/sessions/<N-email>/sessions`.
 
+The app reads the drive temperature every 30 seconds. It also reads it each time that a volume mounts or unmounts. For each local volume that is not internal, the app runs `smartctl -j -i -A` on the whole disk of the volume. It then reads the `temperature` field. If `smartctl` does not answer in 5 seconds, the app skips the disk.
+
 A session file can stay on the disk after its process stops, for example after a crash. If no process with that process ID exists, the app ignores the file. This rule stops the mark from turning for a session that is gone.
 
 ### Resting services
@@ -196,7 +210,7 @@ Use this table to find the cause of a problem:
 | Problem | Cause and fix |
 | --- | --- |
 | The expanded state shows an error line. | Run `~/.local/bin/claude-swap list --json` in Terminal. The app reads the same output, so Terminal shows the same error. |
-| A meter shows `–` in place of a percentage. | claude-swap has no usage data for that limit. Team plans do not report a 7-day limit, so the app does not show that ring for them. |
+| A meter shows `–` in place of a percentage. | claude-swap has no usage data for that limit. Team plans do not report a 7-day limit, so the app does not show that cell for them. |
 | The mark does not turn while a session works. | Make sure that the session file of that session is in one of the folders in "How the app gets its data". |
 | A click brings the terminal to the front, but not the correct tab. | Open System Settings > Privacy & Security > Automation. Turn on iTerm2 or Terminal under ClaudeNotch. The footer of the expanded state also shows this message. |
 | The notes show `Could not save the notes`. | The app cannot write the notes file. The line shows the reason from macOS. Make sure that your user account can write to `~/Library/Application Support/ClaudeNotch`. |

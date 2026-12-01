@@ -3,9 +3,11 @@
 //   usage    `claude-swap list --json` (uses claude-swap's own usage cache and polling)
 //   activity Claude Code's own `sessions/<pid>.json` files, which carry `status: busy | idle | waiting`,
 //            read from ~/.claude/sessions and every ~/.claude-swap-backup/sessions/<N-email>/sessions.
+//   drives   `smartctl -j -A` (smartmontools) on each external disk, for its temperature.
 // The one file the app writes is the notes: ~/Library/Application Support/ClaudeNotch/notes.md.
 import AppKit
 import Combine
+import DiskArbitration
 import IOKit.pwr_mgt
 import SwiftUI
 
@@ -19,19 +21,16 @@ func adaptive(_ light: UInt32, _ dark: UInt32) -> Color {
     })
 }
 
-let brandOrange = NSColor(srgbRed: 0.851, green: 0.467, blue: 0.341, alpha: 1)  // #D97757
-let brandBlue = NSColor(srgbRed: 0.353, green: 0.659, blue: 1.0, alpha: 1)  // #5AA8FF
-let claudeOrange = adaptive(0xBF5A38, 0xD97757)
-let askBlue = adaptive(0x1F6FD6, 0x5AA8FF)  // a session waits for your answer
-let lemburPurple = adaptive(0x7550D6, 0xB897FF)  // mode lembur holds the Mac awake
-// Usage levels, muted so they sit with the glass instead of shouting like system red/green.
-let levelLow = adaptive(0x2A8F5B, 0x7ECCA0)
-let levelMid = adaptive(0xB07812, 0xECB857)
-let levelHigh = adaptive(0xCC3F35, 0xEF6D64)
-// Text on a filled accent: white on the deeper light values, black on the bright dark ones.
-let onAccent = adaptive(0xFFFFFF, 0x000000)
+// Two colours, each with one job. Clay is the accent: a session that needs you. Red is the alarm:
+// a limit at 90% or more, or a problem. Everything else is ink on the glass (see `Ink`).
+let brandOrange = NSColor(srgbRed: 0.851, green: 0.467, blue: 0.341, alpha: 1)  // #D97757, the mark
+let accent = adaptive(0xB4512D, 0xE58F6C)
+let alarm = adaptive(0xBE3A30, 0xF07A6E)
+// Text on a filled accent or on filled ink.
+let onAccent = adaptive(0xFFFFFF, 0x1C120D)
+let onInk = adaptive(0xFFFFFF, 0x161412)
 
-// The appearance of the open panel. The closed notch is always black, like the hardware it hides.
+// The appearance of the panel. Closed and dark, the notch is black, like the hardware it hides.
 enum Appearance: String, CaseIterable {
     case system, light, dark
 
@@ -126,8 +125,26 @@ struct Activity {
     var shells = 0  // busy Bash tool shells under a live session (see `busyShells`)
 }
 
+// An external disk and its temperature, read with smartctl. Only disks that report one show.
+struct Drive: Identifiable, Equatable {
+    let disk: String  // BSD name of the whole disk, for example disk5
+    let name: String  // the volume name, for example irr-v1
+    let model: String
+    let celsius: Int
+
+    static let warm = 50
+    static let hot = 65  // from here the notch shows the temperature in red: time for the fan
+
+    var id: String { disk }
+    var isHot: Bool { celsius >= Self.hot }
+    var state: String { isHot ? "hot, turn on the fan" : celsius >= Self.warm ? "warm" : "cool" }
+}
+
 final class Model: ObservableObject {
     static let cli = NSHomeDirectory() + "/.local/bin/claude-swap"
+    // A launch agent gets a short PATH, so smartctl is looked up at the two Homebrew prefixes.
+    static let smartctl = ["/opt/homebrew/bin/smartctl", "/usr/local/bin/smartctl"]
+        .first { FileManager.default.isExecutableFile(atPath: $0) }
 
     @Published var accounts: [Account] = []
     @Published var error: String?
@@ -153,7 +170,11 @@ final class Model: ObservableObject {
     @Published var lembur = false
     @Published var sleepAt: Date?  // when the current quiet streak ends in sleep; nil while anything runs
 
+    @Published var drives: [Drive] = []
+    var hottestDrive: Drive? { drives.filter(\.isHot).max { $0.celsius < $1.celsius } }
+
     private var loading = false
+    private var readingDrives = false
     private var cycle: [Int: Int] = [:]
     private var noticeWork: DispatchWorkItem?
     private var assertion = IOPMAssertionID(0)
@@ -229,6 +250,58 @@ final class Model: ObservableObject {
                 self.checkLembur()
             }
         }
+    }
+
+    func refreshDrives() {
+        guard !readingDrives else { return }
+        readingDrives = true
+        DispatchQueue.global(qos: .utility).async {
+            let found = Self.scanDrives()
+            DispatchQueue.main.async {
+                self.readingDrives = false
+                if found != self.drives { self.drives = found }
+            }
+        }
+    }
+
+    // Each local volume that is not internal, grouped by its whole disk (an APFS volume reads as its
+    // container, which smartctl accepts). A disk whose bridge hides SMART gives no temperature and
+    // does not show.
+    private static func scanDrives() -> [Drive] {
+        guard let smartctl, let session = DASessionCreate(kCFAllocatorDefault) else { return [] }
+        let keys: [URLResourceKey] = [.volumeIsInternalKey, .volumeIsLocalKey, .volumeNameKey]
+        let urls = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: [.skipHiddenVolumes]) ?? []
+        var names: [String: String] = [:]
+        for url in urls {
+            guard let v = try? url.resourceValues(forKeys: Set(keys)),
+                  v.volumeIsInternal == false, v.volumeIsLocal == true,
+                  let disk = DADiskCreateFromVolumePath(kCFAllocatorDefault, session, url as CFURL),
+                  let whole = DADiskCopyWholeDisk(disk), let bsd = DADiskGetBSDName(whole) else { continue }
+            let id = String(cString: bsd)
+            let name = v.volumeName ?? url.lastPathComponent
+            if names[id].map({ name < $0 }) ?? true { names[id] = name }
+        }
+        return names.keys.sorted().compactMap { id in
+            guard let json = readSmart(smartctl, disk: id),
+                  let temp = (json["temperature"] as? [String: Any])?["current"] as? Int else { return nil }
+            return Drive(disk: id, name: names[id]!, model: json["model_name"] as? String ?? "", celsius: temp)
+        }
+    }
+
+    // smartctl's exit code is a bit mask that is often non-zero on a healthy disk, so only the JSON
+    // counts. A disk that does not answer in 5 seconds is skipped.
+    private static func readSmart(_ smartctl: String, disk: String) -> [String: Any]? {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: smartctl)
+        proc.arguments = ["-j", "-i", "-A", "/dev/" + disk]
+        let out = Pipe()
+        proc.standardOutput = out
+        proc.standardError = FileHandle.nullDevice
+        do { try proc.run() } catch { return nil }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 5) { if proc.isRunning { proc.terminate() } }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
     }
 
     func toggleLembur() {
@@ -560,42 +633,48 @@ enum TerminalFocus {
 
 // MARK: - Views
 
-func color(for pct: Double) -> Color {
-    pct >= 80 ? levelHigh : pct >= 50 ? levelMid : levelLow
+// Ink: the one neutral, at three text strengths and two fills. Every grey in the app is one of these,
+// so the glass reads as one material and the two colours (`accent`, `alarm`) stand out.
+enum Ink {
+    static let primary = Color.primary.opacity(0.88)
+    static let secondary = Color.primary.opacity(0.55)
+    static let tertiary = Color.primary.opacity(0.34)
+    static let hairline = Color.primary.opacity(0.08)
+    static let fill = Color.primary.opacity(0.055)
+    static let fillStrong = Color.primary.opacity(0.11)
 }
 
-// A raised surface on the glass: a top-lit fill and a hairline that fades downwards, so the light
-// reads as coming from above, like the menu bar's. A neutral surface is white in both appearances,
-// faint on dark glass and frosted on light glass; a tinted one keeps its tint.
-struct Surface: View {
-    var radius: CGFloat = 12
-    var fill: Double = 0.045
-    var tint: Color?
-    @Environment(\.colorScheme) private var scheme
-
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        let dark = scheme == .dark
-        let base = tint ?? .white
-        let amount = tint == nil && !dark ? min(0.75, fill * 9) : fill
-        let edge: [Color] = dark ? [.white.opacity(0.1), .white.opacity(0.02)] : [.white.opacity(0.9), .white.opacity(0.35)]
-        shape.fill(LinearGradient(colors: [base.opacity(amount + 0.02), base.opacity(amount)], startPoint: .top, endPoint: .bottom))
-            .overlay(shape.strokeBorder(LinearGradient(colors: edge, startPoint: .top, endPoint: .bottom), lineWidth: 0.5))
-    }
+// Four sizes of SF Pro. Every number that can change uses tabular digits, so it never shifts.
+enum Fonts {
+    static let title = Font.system(size: 15, weight: .semibold)
+    static let body = Font.system(size: 12, weight: .medium)
+    static let figure = Font.system(size: 13, weight: .semibold).monospacedDigit()
+    static let caption = Font.system(size: 10.5, weight: .medium)
 }
 
-// The open panel's material: Liquid Glass on macOS 26 and later, a behind-window blur before it.
-// A light tint keeps the text legible over a busy wallpaper.
+// A limit is critical from 90%, compared on the rounded % the app shows.
+func critical(_ pct: Double) -> Bool { pct.rounded() >= 90 }
+
+// The glass of the panel: Liquid Glass on macOS 26 and later, a behind-window blur before it.
+// A warm tint, dense enough that the text stays legible over a busy wallpaper.
 struct GlassBackground<S: Shape>: View {
     let shape: S
     @Environment(\.colorScheme) private var scheme
 
-    private var tint: Color { scheme == .dark ? .black.opacity(0.35) : .white.opacity(0.45) }
+    private var tint: Color {
+        scheme == .dark ? Color(red: 0.07, green: 0.064, blue: 0.058).opacity(0.76)
+                        : Color(red: 0.99, green: 0.982, blue: 0.968).opacity(0.72)
+    }
+
+    // Liquid Glass keeps its tint light, so a scrim over it gives the dark glass its depth.
+    private var scrim: Color {
+        scheme == .dark ? Color(red: 0.05, green: 0.045, blue: 0.04).opacity(0.5) : Color.white.opacity(0.22)
+    }
 
     var body: some View {
         #if compiler(>=6.2)
         if #available(macOS 26, *) {
-            Color.clear.glassEffect(.regular.tint(tint), in: shape)
+            Color.clear.glassEffect(.regular.tint(tint), in: shape).overlay(shape.fill(scrim))
         } else {
             fallback
         }
@@ -621,21 +700,31 @@ struct BlurView: NSViewRepresentable {
     func updateNSView(_ view: NSVisualEffectView, context: Context) {}
 }
 
-// System, light or dark for the open panel, as three icon buttons.
+// The shared look of the small controls: an 8pt squircle that fills on hover and sinks on press.
+struct ControlBackground: View {
+    let on: Bool
+    let hovering: Bool
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: 8, style: .continuous)
+            .fill(on ? Ink.primary : hovering ? Ink.fillStrong : Ink.fill)
+    }
+}
+
+// System, light or dark, as three icons in one well.
 struct AppearancePicker: View {
     @Binding var value: Appearance
 
     var body: some View {
-        HStack(spacing: 1) {
+        HStack(spacing: 2) {
             ForEach(Appearance.allCases, id: \.self) { a in
                 let on = value == a
                 Button { value = a } label: {
                     Image(systemName: a.icon)
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(Color.primary.opacity(on ? 0.9 : 0.4))
-                        .frame(width: 22, height: 17)
-                        .background(RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            .fill(Color.primary.opacity(on ? 0.12 : 0)))
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(on ? Ink.primary : Ink.tertiary)
+                        .frame(width: 24, height: 20)
+                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(on ? Ink.fillStrong : .clear))
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(PressStyle())
@@ -646,26 +735,24 @@ struct AppearancePicker: View {
             }
         }
         .padding(2)
-        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.primary.opacity(0.06)))
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Ink.fill))
         .animation(.easeOut(duration: 0.14), value: value)
     }
 }
 
-// Small sentence-case label over a group.
+// Small sentence-case label over a group, with an optional count.
 struct Eyebrow: View {
     let text: String
     var count: Int?
-    var tint: Color = .primary
 
     var body: some View {
         HStack(spacing: 5) {
             Text(text)
-            if let count { Text("\(count)").monospacedDigit().foregroundStyle(tint.opacity(0.9)) }
+            if let count { Text("\(count)").monospacedDigit() }
         }
-        .font(.system(size: 10, weight: .semibold))
-        .tracking(0.1)
-        .foregroundStyle(Color.primary.opacity(0.4))
-        .padding(.leading, 2)
+        .font(Fonts.caption)
+        .foregroundStyle(Ink.tertiary)
+        .padding(.leading, 10)
         .accessibilityAddTraits(.isHeader)
     }
 }
@@ -756,13 +843,13 @@ final class MarkView: NSView {
     override func layout() {
         super.layout()
         shape.frame = bounds
-        shape.shadowRadius = bounds.width * 0.3
+        shape.shadowRadius = bounds.width * 0.22
         shape.path = ClaudeMark().path(in: bounds).cgPath
         restart()
     }
 
     func set(animating: Bool, glow: Bool) {
-        shape.shadowOpacity = glow ? 0.75 : 0
+        shape.shadowOpacity = glow ? 0.5 : 0
         guard animating != self.animating else { return }
         self.animating = animating
         restart()
@@ -788,7 +875,7 @@ final class MarkView: NSView {
     }
 }
 
-// A dot that pulses while a session waits for you. Reduced motion keeps it lit and still.
+// A clay dot that pulses while a session waits for you. Reduced motion keeps it lit and still.
 struct PulseDot: NSViewRepresentable {
     let size: CGFloat
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -807,10 +894,10 @@ final class PulseView: NSView {
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
-        dot.backgroundColor = brandBlue.cgColor
-        dot.shadowColor = brandBlue.cgColor
+        dot.backgroundColor = brandOrange.cgColor
+        dot.shadowColor = brandOrange.cgColor
         dot.shadowOffset = .zero
-        dot.shadowOpacity = 0.9
+        dot.shadowOpacity = 0.8
         layer?.addSublayer(dot)
     }
 
@@ -844,48 +931,42 @@ final class PulseView: NSView {
     }
 }
 
-// A ring gauge with the % inside and the title + countdown beside it, so every window of an
-// account fits on one row instead of one bar row each.
+// One limit in the account table: the % over a thin bar, and the time until it resets.
+// Folded, only the % shows. Ink below 90%, the alarm from 90%.
 struct Meter: View {
     let title: String
     let limit: Limit?  // nil: the API sent no data for this window
+    var folded = false
 
-    private static let ring: CGFloat = 32
-    private static let line: CGFloat = 2.5
+    private static let bar: CGFloat = 3
 
     var body: some View {
-        HStack(spacing: 7) {
-            ZStack {
-                Circle().stroke(Color.primary.opacity(0.08), lineWidth: Self.line)
-                if let limit {
-                    let c = color(for: limit.pct)
-                    let f = max(0.02, min(limit.pct, 100) / 100)
-                    Circle()
-                        .trim(from: 0, to: f)
-                        .stroke(AngularGradient(colors: [c.opacity(0.45), c], center: .center,
-                                                startAngle: .degrees(0), endAngle: .degrees(360 * f)),
-                                style: StrokeStyle(lineWidth: Self.line, lineCap: .round))
-                        .rotationEffect(.degrees(-90))
-                        .shadow(color: c.opacity(0.45), radius: 3)
+        let tone = limit.map { critical($0.pct) ? alarm : Ink.primary } ?? Ink.tertiary
+        VStack(alignment: .leading, spacing: 5) {
+            Text(limit.map { "\(Int($0.pct.rounded()))%" } ?? "–")
+                .font(Fonts.figure)
+                .foregroundStyle(tone)
+            if !folded {
+                GeometryReader { g in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Ink.fillStrong)
+                        if let limit, limit.pct > 0 {
+                            Capsule().fill(critical(limit.pct) ? alarm : Ink.secondary)
+                                .frame(width: max(Self.bar, g.size.width * min(limit.pct, 100) / 100))
+                        }
+                    }
                 }
-                Text(limit.map { "\(Int($0.pct.rounded()))" } ?? "–")
-                    .font(.system(size: 10.5, weight: .semibold, design: .rounded).monospacedDigit())
-                    .foregroundStyle(Color.primary.opacity(limit == nil ? 0.35 : 0.95))
+                .frame(height: Self.bar)
+                Text(limit?.countdown ?? " ")
+                    .font(Fonts.caption.monospacedDigit())
+                    .foregroundStyle(Ink.tertiary)
             }
-            .frame(width: Self.ring, height: Self.ring)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.system(size: 10, weight: .semibold)).foregroundStyle(Color.primary.opacity(0.75))
-                Text(limit?.countdown ?? " ").font(.system(size: 9.5, weight: .medium).monospacedDigit())
-                    .foregroundStyle(Color.primary.opacity(0.38))
-            }
-            .lineLimit(1)
-            .minimumScaleFactor(0.8)
         }
+        .lineLimit(1)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .foregroundStyle(.primary)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(title) \(limit.map { "\(Int($0.pct.rounded())) percent" } ?? "no data")")
-        .accessibilityValue(limit?.countdown ?? "")
+        .accessibilityValue(limit?.countdown.map { "resets in \($0)" } ?? "")
     }
 }
 
@@ -896,44 +977,12 @@ struct PressStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .scaleEffect(configuration.isPressed && !reduceMotion ? 0.975 : 1)
-            .brightness(configuration.isPressed ? 0.06 : 0)
+            .opacity(configuration.isPressed ? 0.8 : 1)
             .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
     }
 }
 
-struct Chip: View {
-    let text: String
-    let tint: Color
-
-    var body: some View {
-        Text(text)
-            .font(.system(size: 9.5, weight: .semibold))
-            .foregroundStyle(tint.opacity(0.95))
-            .padding(.horizontal, 5).padding(.vertical, 1.5)
-            .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(tint.opacity(0.13)))
-    }
-}
-
-// "iTerm2 ↗" on hover: where a click goes.
-struct OpenHint: View {
-    let app: String
-    let tint: Color
-
-    var body: some View {
-        HStack(spacing: 3) {
-            Image(systemName: "terminal")
-            Text(app)
-            Image(systemName: "arrow.up.right")
-        }
-        .font(.system(size: 9.5, weight: .semibold))
-        .foregroundStyle(tint)
-        .padding(.horizontal, 7).padding(.vertical, 2)
-        .background(Capsule().fill(tint.opacity(0.16)))
-        .overlay(Capsule().strokeBorder(tint.opacity(0.3), lineWidth: 0.5))
-    }
-}
-
-// Header toggle for mode lembur. Off: "Lembur". On: lit, and a countdown once everything is quiet.
+// Header toggle for mode lembur. Off: "Lembur". On: filled ink, with a countdown once everything is quiet.
 struct LemburToggle: View {
     let on: Bool
     let sleepAt: Date?
@@ -942,7 +991,7 @@ struct LemburToggle: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 4) {
+            HStack(spacing: 5) {
                 Image(systemName: on ? "moon.zzz.fill" : "moon.zzz")
                 if on, let sleepAt {
                     let now = Date()
@@ -952,12 +1001,12 @@ struct LemburToggle: View {
                     Text("Lembur")
                 }
             }
-            .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(on ? onAccent : Color.primary.opacity(hovering ? 0.9 : 0.6))
-            .padding(.horizontal, 8).padding(.vertical, 3)
-            .background(Capsule().fill(on ? lemburPurple : Color.primary.opacity(hovering ? 0.14 : 0.08)))
-            .shadow(color: on ? lemburPurple.opacity(0.5) : .clear, radius: 6)
-            .contentShape(Capsule())
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(on ? onInk : hovering ? Ink.primary : Ink.secondary)
+            .padding(.horizontal, 9)
+            .frame(height: 26)
+            .background(ControlBackground(on: on, hovering: hovering))
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         .buttonStyle(PressStyle())
         .onHover { hovering = $0 }
@@ -970,8 +1019,7 @@ struct LemburToggle: View {
     }
 }
 
-// Header toggle for the notes: a pencil, lit while the notes are open. No label, so the header
-// still fits the status line beside two toggles.
+// Header toggle for the notes: a pencil in a square, filled while the notes are open.
 struct NotesToggle: View {
     let on: Bool
     let action: () -> Void
@@ -980,11 +1028,11 @@ struct NotesToggle: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: "square.and.pencil")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(on ? onAccent : Color.primary.opacity(hovering ? 0.9 : 0.6))
-                .padding(.horizontal, 7).padding(.vertical, 3)
-                .background(Capsule().fill(on ? Color.primary : Color.primary.opacity(hovering ? 0.14 : 0.08)))
-                .contentShape(Capsule())
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(on ? onInk : hovering ? Ink.primary : Ink.secondary)
+                .frame(width: 26, height: 26)
+                .background(ControlBackground(on: on, hovering: hovering))
+                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         .buttonStyle(PressStyle())
         .onHover { hovering = $0 }
@@ -1005,7 +1053,7 @@ struct NotesView: View {
             ZStack(alignment: .topLeading) {
                 // TextEditor insets its text by the line fragment padding, 5pt.
                 if notes.text.isEmpty {
-                    Text("Write a note").foregroundStyle(Color.primary.opacity(0.3)).padding(.leading, 5)
+                    Text("Write a note").foregroundStyle(Ink.tertiary).padding(.leading, 5)
                 }
                 TextEditor(text: $notes.text)
                     .scrollContentBackground(.hidden)
@@ -1013,17 +1061,19 @@ struct NotesView: View {
                     .focusEffectDisabled()
                     .accessibilityLabel("Notes")
             }
-            .font(.system(size: 12))
-            .foregroundStyle(.primary)
-            .padding(8)
+            .font(.system(size: 12.5))
+            .lineSpacing(3)
+            .foregroundStyle(Ink.primary)
+            .padding(10)
             .frame(height: 260)
-            .background(Surface())
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Ink.fill))
             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.primary.opacity(focused ? 0.18 : 0), lineWidth: 1))
+                .strokeBorder(focused ? Ink.fillStrong : .clear, lineWidth: 1))
             Text(notes.problem ?? "Saves as you type · Esc to close")
-                .font(.system(size: 9.5))
-                .foregroundStyle(notes.problem == nil ? Color.primary.opacity(0.4) : levelMid)
+                .font(Fonts.caption)
+                .foregroundStyle(notes.problem == nil ? Ink.tertiary : alarm)
                 .lineLimit(2)
+                .padding(.leading, 10)
                 .help("Saved in \(notes.file.path)")
         }
         .onAppear { focused = true }
@@ -1031,26 +1081,7 @@ struct NotesView: View {
     }
 }
 
-// One limit of a minimized card: its short title, then the % in its level colour.
-struct MiniValue: View {
-    let title: String
-    let limit: Limit?
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 3) {
-            Text(title).font(.system(size: 9.5, weight: .medium)).foregroundStyle(Color.primary.opacity(0.45))
-            Text(limit.map { "\(Int($0.pct.rounded()))" } ?? "–")
-                .font(.system(size: 11, weight: .semibold, design: .rounded).monospacedDigit())
-                .foregroundStyle(limit.map { color(for: $0.pct) } ?? Color.primary.opacity(0.35))
-        }
-        .lineLimit(1)
-        .fixedSize()
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(title) \(limit.map { "\(Int($0.pct.rounded())) percent" } ?? "no data")")
-    }
-}
-
-// Folds an account card to one row and back.
+// Folds an account row to its numbers and back. Shown while the pointer is on the row.
 struct MinimizeButton: View {
     let minimized: Bool
     let account: Int
@@ -1060,24 +1091,26 @@ struct MinimizeButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: minimized ? "chevron.down" : "chevron.up")
-                .font(.system(size: 8.5, weight: .bold))
-                .foregroundStyle(Color.primary.opacity(hovering ? 0.85 : 0.4))
+                .font(.system(size: 8.5, weight: .semibold))
+                .foregroundStyle(hovering ? Ink.primary : Ink.tertiary)
                 .frame(width: 18, height: 18)
-                .background(RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .fill(Color.primary.opacity(hovering ? 0.12 : 0)))
+                .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(hovering ? Ink.fillStrong : .clear))
                 .contentShape(Rectangle())
         }
         .buttonStyle(PressStyle())
         .onHover { hovering = $0 }
         .pointerStyle(.link)
         .animation(.easeOut(duration: 0.14), value: hovering)
-        .help(minimized ? "Show the rings" : "Fold to one row")
+        .help(minimized ? "Show the bars" : "Fold to the numbers")
         .accessibilityLabel(minimized ? "Expand account \(account)" : "Minimize account \(account)")
     }
 }
 
+// One row of the account table: who the account is and what runs on it, then one column per limit.
+// The columns are the same on every row (see `RootView.columns`), so every limit lines up.
 struct AccountRow: View {
     let account: Account
+    let columns: [String]
     let working: Int
     let waiting: Int
     let targets: [Session]  // open sessions of this account, working first
@@ -1086,86 +1119,59 @@ struct AccountRow: View {
     let onMinimize: () -> Void
     @State private var hovering = false
     @State private var app: String?
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    static let nameWidth: CGFloat = 116
     private var clickable: Bool { !targets.isEmpty }
-    private var accent: Color { waiting > 0 ? askBlue : working > 0 ? claudeOrange : Color.primary }
     private var lit: Bool { hovering && clickable }
 
     var body: some View {
+        let limits = Dictionary(Self.meters(account).map { ($0.title, $0.limit) }, uniquingKeysWith: { a, _ in a })
         Button(action: onOpen) {
-            VStack(alignment: .leading, spacing: 9) {
-                HStack(spacing: 7) {
-                    Text("\(account.number)")
-                        .font(.system(size: 10.5, weight: .bold, design: .rounded).monospacedDigit())
-                        .foregroundStyle(lit ? onAccent : Color.primary.opacity(0.8))
-                        .frame(width: 18, height: 18)
-                        .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(lit ? accent : Color.primary.opacity(0.1)))
-                    Text(account.label).font(.system(size: 12, weight: .semibold)).tracking(-0.1).lineLimit(1)
-                    if minimized {
-                        // One row: who waits or works is a dot, every limit is a number.
-                        if waiting > 0 { statusDot(askBlue, "\(waiting) waiting") }
-                        if working > 0 { statusDot(claudeOrange, "\(working) working") }
-                        Spacer(minLength: 4)
-                        if account.usage == nil, let status = account.usageStatus, status != "ok" {
-                            Text(status).font(.system(size: 10, weight: .medium)).foregroundStyle(levelMid)
-                        } else {
-                            HStack(spacing: 9) {
-                                ForEach(Array(meters.enumerated()), id: \.offset) { _, m in MiniValue(title: m.short, limit: m.limit) }
-                            }
-                        }
-                    } else {
-                        if account.active {
-                            Chip(text: "default", tint: .primary)
-                                .help("Account in ~/.claude: what a plain `claude` runs as. `claude-swap run N` tabs use their own.")
-                        }
-                        if waiting > 0 { Chip(text: "\(waiting) waiting", tint: askBlue) }
-                        if working > 0 { Chip(text: "\(working) working", tint: claudeOrange) }
-                        Spacer(minLength: 4)
-                        if let status = account.usageStatus, status != "ok" {
-                            Text(status).font(.system(size: 10, weight: .medium)).foregroundStyle(levelMid)
-                        }
-                        if lit, let app {
-                            OpenHint(app: targets.count > 1 ? "\(app) · \(targets.count)" : app, tint: accent)
-                                .transition(.opacity.combined(with: .offset(x: reduceMotion ? 0 : 6)))
-                        } else if hovering && !clickable {
-                            Text("no open session")
-                                .font(.system(size: 9.5, weight: .medium))
-                                .foregroundStyle(Color.primary.opacity(0.35))
-                                .transition(.opacity)
+            HStack(alignment: .top, spacing: 10) {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 7) {
+                        badge
+                        Text(account.label).font(Fonts.body).foregroundStyle(Ink.primary).lineLimit(1)
+                        // Folded to one line, the status is a dot: clay when a session needs you.
+                        if minimized && (waiting > 0 || working > 0) {
+                            let label = waiting > 0 ? "\(waiting) needs you" : "\(working) working"
+                            Circle().fill(waiting > 0 ? accent : Ink.secondary).frame(width: 5, height: 5)
+                                .help(label).accessibilityLabel(label)
                         }
                     }
+                    .padding(.trailing, 18)  // the fold button sits here
+                    if !minimized {
+                        status.font(Fonts.caption).lineLimit(1).padding(.leading, 25)
+                    }
                 }
-                .frame(height: 18)
-                .padding(.trailing, Self.toggleRoom)  // the minimize button sits over this corner
-                .foregroundStyle(.primary)
-                if !minimized {
-                    // Empty slots keep every ring in the same column on every card.
-                    let shown = meters
-                    HStack(spacing: 8) {
-                        ForEach(Array(shown.enumerated()), id: \.offset) { _, m in Meter(title: m.title, limit: m.limit) }
-                        ForEach(shown.count..<max(shown.count, 3), id: \.self) { _ in
+                .frame(width: Self.nameWidth, alignment: .leading)
+                if account.usage == nil, let s = account.usageStatus, s != "ok" {
+                    Text("Usage \(s)").font(Fonts.caption).foregroundStyle(Ink.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, 2)
+                } else {
+                    ForEach(columns, id: \.self) { c in
+                        if let limit = limits[c] {
+                            Meter(title: c, limit: limit, folded: minimized)
+                        } else {
                             Color.clear.frame(maxWidth: .infinity, maxHeight: 1)
                         }
                     }
-                    .transition(.opacity)
                 }
             }
-            .padding(.horizontal, 11).padding(.top, 10).padding(.bottom, minimized ? 10 : 11)
-            .background(Surface(fill: background))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(lit ? accent.opacity(0.45) : .clear, lineWidth: 1))
-            .shadow(color: lit ? accent.opacity(0.2) : .clear, radius: 12)
-            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .padding(.horizontal, 10)
+            .padding(.top, 9).padding(.bottom, 10)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(lit ? Ink.fill : .clear))
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .buttonStyle(PressStyle())
         .disabled(!clickable)
-        // Over the card, not inside its label, so its click never opens the terminal.
-        .overlay(alignment: .topTrailing) {
+        // Over the row, not inside its label, so its click never opens the terminal.
+        .overlay(alignment: .topLeading) {
             MinimizeButton(minimized: minimized, account: account.number, action: onMinimize)
-                .padding(.top, 10).padding(.trailing, 8)
+                .opacity(hovering ? 1 : 0)
+                .padding(.leading, 10 + Self.nameWidth - 18).padding(.top, 8)
         }
-        .scaleEffect(lit && !reduceMotion ? 1.01 : 1)
         .onHover { inside in
             if inside, let first = targets.first { app = TerminalFocus.app(first.pid)?.localizedName ?? "Terminal" }
             hovering = inside
@@ -1173,33 +1179,71 @@ struct AccountRow: View {
         .pointerStyle(clickable ? .link : nil)
         .animation(.easeOut(duration: 0.16), value: hovering)
         .help(targets.count > 1 ? "Click to open its terminal. Click again for the next of \(targets.count) sessions." : "")
-        .accessibilityLabel("Account \(account.number), \(account.label)")
+        .accessibilityLabel("Account \(account.number), \(account.label)\(account.active ? ", default" : "")")
         .accessibilityHint(clickable ? "Opens its terminal" : "No open session")
     }
 
-    static let toggleRoom: CGFloat = 22
-
-    private func statusDot(_ tint: Color, _ label: String) -> some View {
-        Circle().fill(tint).frame(width: 6, height: 6).help(label).accessibilityLabel(label)
+    // The number, filled for the default account: the one in ~/.claude that a plain `claude` runs as.
+    private var badge: some View {
+        Text("\(account.number)")
+            .font(.system(size: 10, weight: .semibold).monospacedDigit())
+            .foregroundStyle(account.active ? onInk : Ink.secondary)
+            .frame(width: 18, height: 18)
+            .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(account.active ? Ink.primary : Ink.fillStrong))
+            .help(account.active ? "Default: the account in ~/.claude, what a plain `claude` runs as" : "")
     }
 
-    // `short` titles the one-row value of a minimized card.
-    private var meters: [(title: String, short: String, limit: Limit?)] {
+    // Under the name: where a click goes while you point at it, else whether a session needs you or works.
+    @ViewBuilder private var status: some View {
+        if lit, let app {
+            Text("Open in \(app)\(targets.count > 1 ? " · \(targets.count)" : "") ↗").foregroundStyle(Ink.secondary)
+        } else if waiting > 0 {
+            // One line fits one state: the one that needs you wins.
+            Text("\(waiting) needs you").foregroundStyle(accent)
+        } else if working > 0 {
+            Text("\(working) working").foregroundStyle(Ink.secondary)
+        } else if hovering {
+            Text("No open session").foregroundStyle(Ink.tertiary)
+        } else {
+            Text(account.active ? "Default" : "Idle").foregroundStyle(Ink.tertiary)
+        }
+    }
+
+    // The limits of an account, in column order. The 5-hour window hides from 90% weekly and the
+    // model limits from 100% (see `Usage.showsFiveHour`).
+    static func meters(_ account: Account) -> [(title: String, limit: Limit?)] {
         let usage = account.usage
-        var out: [(title: String, short: String, limit: Limit?)] = []
-        // Hidden once the weekly limit reaches 90% (see `Usage.showsFiveHour`).
-        if usage?.showsFiveHour ?? true { out.append(("5-hour", "5h", usage?.fiveHour)) }
-        // Team-plan seats report no 7d window, so the ring only shows when the API sends one.
-        if let w = usage?.sevenDay { out.append(("Weekly", "7d", w)) }
-        // One ring per model-scoped weekly limit, titled with the model's name ("Fable").
-        // Hidden once the weekly limit is used up.
-        if usage?.showsScoped ?? true { out += (usage?.scoped ?? []).map { ($0.name ?? "Model", $0.name ?? "Model", $0) } }
+        var out: [(title: String, limit: Limit?)] = []
+        if usage?.showsFiveHour ?? true { out.append(("5-hour", usage?.fiveHour)) }
+        // Team-plan seats report no 7d window, so the column only shows when the API sends one.
+        if let w = usage?.sevenDay { out.append(("Weekly", w)) }
+        // One column per model-scoped weekly limit, titled with the model's name ("Fable").
+        if usage?.showsScoped ?? true { out += (usage?.scoped ?? []).map { ($0.name ?? "Model", $0) } }
         return out
     }
+}
 
-    private var background: Double {
-        let base = account.active ? 0.065 : 0.035
-        return hovering ? base + (clickable ? 0.05 : 0.015) : base
+// One external disk: its volume, its model, the state and the temperature. Red only when hot.
+struct DriveRow: View {
+    let drive: Drive
+
+    var body: some View {
+        let tone = drive.isHot ? alarm : Ink.secondary
+        HStack(spacing: 8) {
+            Image(systemName: "externaldrive.fill")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(tone)
+                .frame(width: 12)
+            Text(drive.name).font(Fonts.body).foregroundStyle(Ink.primary).lineLimit(1)
+            Text(drive.model).font(Fonts.caption).foregroundStyle(Ink.tertiary).lineLimit(1)
+            Spacer(minLength: 6)
+            Text(drive.state).font(Fonts.caption).foregroundStyle(tone)
+            Text("\(drive.celsius)°C").font(Fonts.figure).foregroundStyle(drive.isHot ? alarm : Ink.primary)
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 28)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(drive.name), \(drive.celsius) degrees Celsius, \(drive.state)")
     }
 }
 
@@ -1209,35 +1253,38 @@ struct SessionRow: View {
     let onOpen: () -> Void
     @State private var hovering = false
 
-    private var tint: Color { session.needsYou ? askBlue : claudeOrange }
     // A waiting session names what it waits for; a working one only names an unusual status.
     private var label: String? {
         session.needsYou ? session.ask : session.status != "busy" ? session.status : nil
     }
 
+    // A session that needs you is the one place the accent fills a surface.
+    private var background: Color {
+        session.needsYou ? accent.opacity(hovering ? 0.18 : 0.11) : hovering ? Ink.fill : .clear
+    }
+
     var body: some View {
         Button(action: onOpen) {
-            HStack(spacing: 7) {
-                Circle().fill(tint).frame(width: 5, height: 5)
-                    .shadow(color: tint.opacity(hovering ? 0.9 : 0), radius: 3)
-                Text(session.name).font(.system(size: 11, weight: .semibold)).foregroundStyle(.primary)
-                Text(session.folder).font(.system(size: 10.5)).foregroundStyle(Color.primary.opacity(0.45)).lineLimit(1)
-                Spacer()
+            HStack(spacing: 8) {
+                Circle().fill(session.needsYou ? accent : Ink.tertiary).frame(width: 6, height: 6)
+                Text(session.name).font(Fonts.body).foregroundStyle(Ink.primary).lineLimit(1)
+                Text(session.folder).font(Fonts.caption).foregroundStyle(Ink.tertiary).lineLimit(1)
+                Spacer(minLength: 6)
                 if let label {
-                    Text(label).font(.system(size: 9.5)).foregroundStyle(tint.opacity(0.85))
+                    Text(label).font(Fonts.caption).foregroundStyle(session.needsYou ? accent : Ink.secondary)
                 }
                 if let n = account {
-                    Text("#\(n)").font(.system(size: 9.5, weight: .medium).monospacedDigit())
-                        .foregroundStyle(Color.primary.opacity(0.4))
+                    Text("#\(n)").font(Fonts.caption.monospacedDigit()).foregroundStyle(Ink.tertiary)
                 }
                 Image(systemName: "arrow.up.right")
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(tint)
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(session.needsYou ? accent : Ink.secondary)
                     .opacity(hovering ? 1 : 0)
             }
-            .padding(.horizontal, 7).padding(.vertical, 4)
-            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(tint.opacity(hovering ? 0.14 : 0)))
-            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .padding(.horizontal, 10)
+            .frame(height: 28)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(background))
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         .buttonStyle(PressStyle())
         .onHover { hovering = $0 }
@@ -1256,6 +1303,7 @@ struct RootView: View {
     static let wing: CGFloat = 84
     static let maxSessions = 5
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         content
@@ -1267,46 +1315,46 @@ struct RootView: View {
             .animation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.82), value: model.lembur)
             .animation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.82), value: model.notesOpen)
             .animation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.82), value: model.minimized)
+            .animation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.82), value: model.drives.map(\.disk))
+            .animation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.82), value: model.hottestDrive?.disk)
     }
 
-    // Closed, the shape is black like the hardware it hides. Open, it is glass up to the top edge,
-    // and the hardware notch reads as a cutout in it.
+    // Closed in the dark appearance, the shape is black like the hardware it hides. Otherwise it is
+    // glass up to the top edge, and the hardware notch reads as a cutout in it. In the light
+    // appearance the closed glass morphs into the open glass. A hairline draws the edge on any
+    // wallpaper, and a soft shadow lifts the shape off the menu bar.
     @ViewBuilder private var shape: some View {
-        if model.expanded {
-            GlassBackground(shape: NotchShape(radius: 24)).transition(.opacity)
+        if scheme == .dark && !model.expanded {
+            NotchShape(radius: 10).fill(.black).transition(.opacity)
         } else {
-            NotchShape(radius: 9).fill(.black).transition(.opacity)
+            let open = model.expanded
+            let s = NotchShape(radius: open ? 22 : 10)
+            let shade = scheme == .dark ? Color.black.opacity(0.45) : Color(red: 0.24, green: 0.2, blue: 0.16).opacity(0.18)
+            GlassBackground(shape: s)
+                .overlay(s.stroke(Ink.hairline, lineWidth: 0.5))
+                .shadow(color: shade, radius: open ? 24 : 6, y: open ? 10 : 2)
+                .transition(.opacity)
         }
     }
 
     @ViewBuilder private var content: some View {
         if model.expanded {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 18) {
                 header
-                Rectangle().fill(Color.primary.opacity(0.07)).frame(height: 0.5)
                 if model.notesOpen {
                     NotesView(notes: notes)
                 } else {
-                    if !model.needsYou.isEmpty { sessionList("Needs you", model.needsYou, tint: askBlue) }
-                    if !model.working.isEmpty { sessionList("Working", model.working, tint: claudeOrange) }
-                    VStack(alignment: .leading, spacing: 6) {
-                        Eyebrow(text: "Accounts")
-                        ForEach(model.accounts) { a in
-                            AccountRow(account: a, working: model.workingCount(account: a.number),
-                                       waiting: model.needsYouCount(account: a.number),
-                                       targets: model.sessions(account: a.number),
-                                       minimized: model.minimized.contains(a.number),
-                                       onOpen: { model.open(account: a.number) },
-                                       onMinimize: { model.toggleMinimized(a.number) })
-                        }
-                    }
+                    if !model.needsYou.isEmpty { sessionList("Needs you", model.needsYou) }
+                    if !model.working.isEmpty { sessionList("Working", model.working) }
+                    accounts
+                    if !model.drives.isEmpty { drives }
                     footer
                 }
             }
-            .padding(.top, notchHeight + 12)
-            .padding(.horizontal, 16)
-            .padding(.bottom, 16)
-            .frame(width: 384)
+            .padding(.top, notchHeight + 14)
+            .padding(.horizontal, 14)
+            .padding(.bottom, 14)
+            .frame(width: 400)
             .transition(.opacity)
         } else {
             HStack(spacing: 0) {
@@ -1314,9 +1362,8 @@ struct RootView: View {
                 Color.clear.frame(width: notchWidth)
                 usageWing
             }
-            .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
-            .foregroundStyle(.white)
-            .environment(\.colorScheme, .dark)  // the wings sit on black whatever the appearance
+            .font(.system(size: 11, weight: .semibold).monospacedDigit())
+            .foregroundStyle(Ink.primary)
             .frame(height: notchHeight)
             .transition(.opacity)
         }
@@ -1326,22 +1373,12 @@ struct RootView: View {
         let n = model.working.count
         let w = model.needsYou.count
         return HStack(spacing: 10) {
-            ClaudeLogo(working: n > 0, size: 24)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Claude").font(.system(size: 14, weight: .semibold)).tracking(-0.2).foregroundStyle(.primary)
-                HStack(spacing: 6) {
-                    if w > 0 {
-                        Text("\(w) waiting for you").foregroundStyle(askBlue)
-                    }
-                    if n > 0 {
-                        Text("\(n) working").foregroundStyle(claudeOrange)
-                    }
-                    if w == 0 && n == 0 {
-                        Text("Idle").foregroundStyle(Color.primary.opacity(0.45))
-                    }
-                }
-                .font(.system(size: 10.5, weight: .medium))
-                .contentTransition(.opacity)
+            ClaudeLogo(working: n > 0, size: 22)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Claude").font(Fonts.title).tracking(-0.2).foregroundStyle(Ink.primary)
+                summary(working: n, waiting: w)
+                    .font(Fonts.caption)
+                    .contentTransition(.opacity)
             }
             Spacer()
             HStack(spacing: 6) {
@@ -1349,22 +1386,76 @@ struct RootView: View {
                 LemburToggle(on: model.lembur, sleepAt: model.sleepAt) { model.toggleLembur() }
             }
         }
+        .padding(.horizontal, 6)
     }
 
-    private func sessionList(_ title: String, _ list: [Session], tint: Color) -> some View {
+    private func summary(working n: Int, waiting w: Int) -> Text {
+        if w == 0 && n == 0 { return Text("Idle").foregroundStyle(Ink.tertiary) }
+        let ask = Text("\(w) needs you").foregroundStyle(accent)
+        let work = Text("\(n) working").foregroundStyle(Ink.secondary)
+        if w > 0 && n > 0 { return ask + Text("  ·  ").foregroundStyle(Ink.tertiary) + work }
+        return w > 0 ? ask : work
+    }
+
+    private func sessionList(_ title: String, _ list: [Session]) -> some View {
         let shown = list.prefix(Self.maxSessions)
         let rest = list.count - shown.count
         return VStack(alignment: .leading, spacing: 6) {
-            Eyebrow(text: title, count: list.count, tint: tint)
-            VStack(alignment: .leading, spacing: 1) {
+            Eyebrow(text: title, count: list.count)
+            VStack(alignment: .leading, spacing: 2) {
                 ForEach(shown) { s in SessionRow(session: s, account: model.accountOf(s)) { model.open(s) } }
                 if rest > 0 {
-                    Text("+\(rest) more").font(.system(size: 10)).foregroundStyle(Color.primary.opacity(0.4))
-                        .padding(.leading, 19).padding(.vertical, 2)
+                    Text("\(rest) more").font(Fonts.caption).foregroundStyle(Ink.tertiary)
+                        .padding(.leading, 24).padding(.vertical, 2)
                 }
             }
-            .padding(3)
-            .background(Surface(fill: 0.07, tint: tint))
+        }
+        .transition(.opacity.combined(with: .move(edge: .top)))
+    }
+
+    // Every limit any account reports, as one column each: 5-hour, weekly, then the model limits.
+    private var columns: [String] {
+        var out: [String] = []
+        for a in model.accounts {
+            for m in AccountRow.meters(a) where !out.contains(m.title) { out.append(m.title) }
+        }
+        func rank(_ t: String) -> Int { t == "5-hour" ? 0 : t == "Weekly" ? 1 : 2 }
+        return out.enumerated().sorted { (rank($0.element), $0.offset) < (rank($1.element), $1.offset) }.map(\.element)
+    }
+
+    private var accounts: some View {
+        let cols = columns
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 10) {
+                Text("Accounts").frame(width: AccountRow.nameWidth, alignment: .leading)
+                ForEach(cols, id: \.self) { Text($0).frame(maxWidth: .infinity, alignment: .leading) }
+            }
+            .font(Fonts.caption)
+            .foregroundStyle(Ink.tertiary)
+            .lineLimit(1)
+            .padding(.horizontal, 10)
+            .accessibilityAddTraits(.isHeader)
+            VStack(spacing: 0) {
+                ForEach(Array(model.accounts.enumerated()), id: \.element.id) { i, a in
+                    if i > 0 { Rectangle().fill(Ink.hairline).frame(height: 0.5).padding(.horizontal, 10) }
+                    AccountRow(account: a, columns: cols,
+                               working: model.workingCount(account: a.number),
+                               waiting: model.needsYouCount(account: a.number),
+                               targets: model.sessions(account: a.number),
+                               minimized: model.minimized.contains(a.number),
+                               onOpen: { model.open(account: a.number) },
+                               onMinimize: { model.toggleMinimized(a.number) })
+                }
+            }
+        }
+    }
+
+    private var drives: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Eyebrow(text: "Drives")
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(model.drives) { DriveRow(drive: $0) }
+            }
         }
         .transition(.opacity.combined(with: .move(edge: .top)))
     }
@@ -1372,39 +1463,38 @@ struct RootView: View {
     private var footer: some View {
         HStack(spacing: 6) {
             if let notice = model.notice {
-                Text(notice).foregroundStyle(levelMid).lineLimit(2)
+                Text(notice).foregroundStyle(alarm).lineLimit(2)
             } else if let err = model.error {
-                Text(err).foregroundStyle(levelMid).lineLimit(2)
+                Text(err).foregroundStyle(alarm).lineLimit(2)
             } else if model.lembur {
                 Text(model.sleepAt == nil ? "Lembur: waiting for every agent to stop"
                                           : "Lembur: all quiet. Any activity restarts the countdown")
-                    .foregroundStyle(lemburPurple.opacity(0.85))
+                    .foregroundStyle(Ink.secondary)
             } else if let t = model.updatedAt {
-                Circle().fill(levelLow.opacity(0.8)).frame(width: 4, height: 4)
                 Text("Updated \(t.formatted(date: .omitted, time: .shortened))")
             }
             Spacer()
             AppearancePicker(value: $model.appearance)
         }
-        .font(.system(size: 9.5, weight: .medium))
-        .foregroundStyle(Color.primary.opacity(0.38))
-        .padding(.leading, 2)
+        .font(Fonts.caption)
+        .foregroundStyle(Ink.tertiary)
+        .padding(.leading, 10)
     }
 
-    // Left of the notch: the Claude mark, how many sessions are working, and a pulsing blue dot
-    // with a count when a session waits for your answer.
+    // Left of the notch: the Claude mark, how many sessions work, and a pulsing clay dot with a
+    // count when a session waits for your answer.
     private var statusWing: some View {
         let n = model.working.count
         let w = model.needsYou.count
-        return HStack(spacing: 5) {
-            ClaudeLogo(working: n > 0, size: 16)
+        return HStack(spacing: 6) {
+            ClaudeLogo(working: n > 0, size: 14)
             if n > 0 {
-                Text("\(n)").foregroundStyle(claudeOrange).transition(.opacity.combined(with: .scale))
+                Text("\(n)").transition(.opacity.combined(with: .scale))
             }
             if w > 0 {
-                HStack(spacing: 3) {
-                    PulseDot(size: 6)
-                    Text("\(w)").foregroundStyle(askBlue)
+                HStack(spacing: 4) {
+                    PulseDot(size: 5)
+                    Text("\(w)").foregroundStyle(accent)
                 }
                 .transition(.opacity.combined(with: .scale))
                 .accessibilityElement(children: .ignore)
@@ -1413,37 +1503,49 @@ struct RootView: View {
             if model.lembur {
                 Image(systemName: "moon.zzz.fill")
                     .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(lemburPurple)
+                    .foregroundStyle(Ink.secondary)
                     .transition(.opacity.combined(with: .scale))
                     .accessibilityLabel("Mode lembur on")
+            }
+            if let hot = model.hottestDrive {
+                HStack(spacing: 2) {
+                    Image(systemName: "thermometer.medium").font(.system(size: 9, weight: .semibold))
+                    Text("\(hot.celsius)°")
+                }
+                .foregroundStyle(alarm)
+                .transition(.opacity.combined(with: .scale))
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(hot.name) is hot, \(hot.celsius) degrees Celsius")
             }
         }
         .frame(width: Self.wing)
     }
 
-    // Right of the notch: one gauge per account (the active one lit), plus the active account's %.
-    // Each gauge reads the account's 5h window, or its weekly one once the 5h one hides on the card.
+    // Right of the notch: one tick per account (the active one lit), then the active account's %.
+    // Each tick reads the account's 5h window, or its weekly one once the 5h one hides.
     private var usageWing: some View {
         let head = model.active?.usage?.headline
         let pct = head?.limit?.pct
-        return HStack(spacing: 6) {
-            HStack(alignment: .bottom, spacing: 2.5) {
+        return HStack(spacing: 7) {
+            HStack(alignment: .bottom, spacing: 2) {
                 ForEach(model.accounts) { a in
                     let p = a.usage?.headline.limit?.pct ?? 0
                     ZStack(alignment: .bottom) {
-                        Capsule().fill(Color.primary.opacity(0.14))
-                        Capsule().fill(color(for: p)).frame(height: max(2, 13 * min(p, 100) / 100))
+                        RoundedRectangle(cornerRadius: 1).fill(Ink.fillStrong)
+                        RoundedRectangle(cornerRadius: 1).fill(critical(p) ? alarm : Ink.primary)
+                            .frame(height: max(1.5, 12 * min(p, 100) / 100))
                     }
-                    .frame(width: 4, height: 13)
-                    .opacity(a.active ? 1 : 0.4)
+                    .frame(width: 2.5, height: 12)
+                    .opacity(a.active ? 1 : 0.45)
                 }
             }
-            HStack(alignment: .firstTextBaseline, spacing: 2) {
+            .accessibilityHidden(true)
+            HStack(alignment: .firstTextBaseline, spacing: 3) {
                 if let head, head.title != "5h" {
-                    Text(head.title).font(.system(size: 8, weight: .semibold)).foregroundStyle(Color.primary.opacity(0.45))
+                    Text(head.title).font(.system(size: 9, weight: .medium)).foregroundStyle(Ink.tertiary)
                 }
                 Text(pct.map { "\(Int($0.rounded()))%" } ?? "–")
-                    .foregroundStyle(pct.map(color(for:)) ?? Color.primary.opacity(0.5))
+                    .foregroundStyle(pct.map { critical($0) ? alarm : Ink.primary } ?? Ink.tertiary)
             }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(pct.map { "\(head?.title == "7d" ? "Weekly" : "5-hour") usage \(Int($0.rounded())) percent" }
@@ -1540,6 +1642,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Session files are a handful of tiny JSON reads, so a 1s poll keeps the logo honest.
         model.refreshSessions()
         Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.model.refreshSessions() }
+        // A temperature moves slowly, so 30s is enough. A mount or an unmount reads at once.
+        model.refreshDrives()
+        Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.model.refreshDrives() }
+        let ws = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
+            ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in self?.model.refreshDrives() }
+        }
         NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] _ in self?.trackMouse() }
         // While the notes hold the keyboard, ClaudeNotch is the active app, so a move can come here
         // rather than to the app below.
@@ -1589,7 +1698,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.orderFrontRegardless()
     }
 
-    // Visible black shape in screen coordinates, anchored to the top center of the panel.
+    // Visible shape in screen coordinates, anchored to the top center of the panel.
     var hotRect: NSRect {
         let size = model.contentSize
         let f = panel.frame
