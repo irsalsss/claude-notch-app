@@ -55,8 +55,9 @@ enum Appearance: String, CaseIterable {
 
 struct Session: Identifiable, Equatable {
     let pid: Int32
-    let name: String
+    var name: String  // the iTerm2 tab title you set, else the name Claude Code gives the session
     let cwd: String
+    let tty: String?
     let status: String
     let waitingFor: String?
     let account: Int?  // nil: a plain `claude` on ~/.claude, which runs as claude-swap's default account
@@ -184,6 +185,7 @@ final class Model: ObservableObject {
     private var quietSince: Date?
     private var shellsAt = Date.distantPast
     private var busy: [Int32: Int] = [:]  // busy shells per `shell` session, from the last shell scan
+    private var tabTitles: [String: String] = [:]  // tty -> tab title you set in iTerm2, from the last scan
 
     static let quietFor: TimeInterval = 120  // every session idle this long before the sleep
     static let transcriptQuiet: TimeInterval = 180  // no transcript write for this long
@@ -239,9 +241,14 @@ final class Model: ObservableObject {
             let scanned = Self.scanSessions()
             let shelled = Set(scanned.filter { $0.status == "shell" }.map(\.pid))
             let busy = rescan ? Self.busyShells(under: shelled) : nil
+            let titles = rescan ? Self.scanTabTitles() : nil
             DispatchQueue.main.async {
                 var found = scanned
                 if let busy { self.busy = busy }
+                if let titles { self.tabTitles = titles }
+                for i in found.indices {
+                    if let t = found[i].tty.flatMap({ self.tabTitles[$0] }) { found[i].name = t }
+                }
                 // Before the first shell scan of a session, its shell counts as busy.
                 for i in found.indices where found[i].status == "shell" {
                     found[i].shellBusy = self.busy[found[i].pid].map { $0 > 0 } ?? true
@@ -454,10 +461,39 @@ final class Model: ObservableObject {
                       let s = try? JSONDecoder().decode(SessionFile.self, from: data),
                       isAlive(s.pid), seen.insert(s.pid).inserted else { continue }
                 out.append(Session(pid: s.pid, name: s.name ?? "pid \(s.pid)", cwd: s.cwd ?? "",
-                                   status: s.status ?? "idle", waitingFor: s.waitingFor, account: dir.account))
+                                   tty: TerminalFocus.tty(s.pid), status: s.status ?? "idle", waitingFor: s.waitingFor, account: dir.account))
             }
         }
         return out.sorted { ($0.account ?? 0, $0.name) < ($1.account ?? 0, $1.name) }
+    }
+
+    // Tab titles you set in iTerm2 (Edit Tab Title), keyed by the tty of each session in the tab.
+    // A tab with no title of your own is left out, so its session keeps Claude Code's name. iTerm2
+    // is asked only while it runs, because an AppleScript `tell` would launch it.
+    private static func scanTabTitles() -> [String: String] {
+        guard !NSRunningApplication.runningApplications(withBundleIdentifier: "com.googlecode.iterm2").isEmpty,
+              let out = output("/usr/bin/osascript", ["-e", """
+                tell application id "com.googlecode.iterm2"
+                    set out to ""
+                    repeat with w in windows
+                        repeat with t in tabs of w
+                            repeat with s in sessions of t
+                                tell s to set o to variable named "tab.titleOverride"
+                                if o is not missing value and o is not "" then
+                                    set out to out & (tty of s) & (character id 9) & o & linefeed
+                                end if
+                            end repeat
+                        end repeat
+                    end repeat
+                    return out
+                end tell
+                """]) else { return [:] }
+        var titles: [String: String] = [:]
+        for line in out.split(separator: "\n") {
+            let f = line.split(separator: "\t", maxSplits: 1)
+            if f.count == 2 { titles[String(f[0])] = String(f[1]).trimmingCharacters(in: .whitespaces) }
+        }
+        return titles
     }
 
     // A crashed session leaves its file behind with a stale status, so only live pids count.
