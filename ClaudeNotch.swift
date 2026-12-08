@@ -1388,17 +1388,15 @@ struct RootView: View {
     // Closed in the dark appearance, the shape is black like the hardware it hides. Otherwise it is
     // glass up to the top edge, and the hardware notch reads as a cutout in it. In the light
     // appearance the closed glass morphs into the open glass. A hairline draws the edge on any
-    // wallpaper, and a soft shadow lifts the shape off the menu bar.
+    // wallpaper. No drop shadow, so nothing smears behind the shape.
     @ViewBuilder private var shape: some View {
         if scheme == .dark && !model.expanded {
             NotchShape(radius: 10).fill(.black).transition(.opacity)
         } else {
             let open = model.expanded
             let s = NotchShape(radius: open ? 22 : 10)
-            let shade = scheme == .dark ? Color.black.opacity(0.45) : Color(red: 0.24, green: 0.2, blue: 0.16).opacity(0.18)
             GlassBackground(shape: s)
                 .overlay(s.stroke(Ink.hairline, lineWidth: 0.5))
-                .shadow(color: shade, radius: open ? 24 : 6, y: open ? 10 : 2)
                 .transition(.opacity)
         }
     }
@@ -1698,7 +1696,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var panel: NotchPanel!
     var collapseWork: DispatchWorkItem?
     var appearanceSink: AnyCancellable?
-    // Wider and taller than the open shape, so its drop shadow and a long session list both fit.
+    // Wider and taller than the open shape, so a long session list fits.
     static let panelSize = CGSize(width: 460, height: 760)
 
     func applicationDidFinishLaunching(_ note: Notification) {
